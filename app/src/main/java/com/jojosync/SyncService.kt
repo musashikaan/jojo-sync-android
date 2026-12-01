@@ -68,6 +68,14 @@ class SyncService : Service() {
     private var connectedToRoom = false
     private var active = false
     private var overlay: Overlay? = null
+    private var retryDelay = 2000L          // 2 sn'den baslayip 30 sn'ye kadar artar
+    private var retryPending = false
+    private var beatCount = 0
+    private val clientId by lazy {
+        prefs.getString("clientId", null) ?: java.util.UUID.randomUUID().toString().also {
+            prefs.edit().putString("clientId", it).apply()
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -341,28 +349,45 @@ class SyncService : Service() {
         val req = try { Request.Builder().url(server).build() } catch (e: Exception) {
             status("Sunucu adresi hatalı: wss:// ile başlamalı"); return
         }
+        ws?.cancel()
         ws = client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                webSocket.send(JSONObject().put("type", "join").put("room", room).put("from", name).toString())
+                webSocket.send(JSONObject().put("type", "join").put("room", room).put("from", name)
+                    .put("id", clientId).toString())
+                main.post { retryDelay = 2000L }
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                main.post { try { onRemote(JSONObject(text)) } catch (_: Exception) {} }
+                main.post {
+                    if (webSocket !== ws) return@post   // eski baglantidan gelen mesaji yok say
+                    try { onRemote(JSONObject(text)) } catch (_: Exception) {}
+                }
             }
 
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = retry()
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = retry()
+            // Sunucu kapatmak isterse (ornegin Render yeniden basladiginda) hemen kapat ve yeniden baglan
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(1000, null)
+                retry(webSocket)
+            }
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = retry(webSocket)
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = retry(webSocket)
         })
     }
 
-    private fun retry() {
+    private fun retry(from: WebSocket) {
         main.post {
+            if (from !== ws || retryPending) return@post   // eski soket ya da zaten planlandi
             connectedToRoom = false
             partnerOnline = false
             event("partner")
             if (active) {
+                retryPending = true
                 status("Bağlantı koptu, tekrar deneniyor...")
-                main.postDelayed({ connect() }, 3000)
+                main.postDelayed({
+                    retryPending = false
+                    connect()
+                }, retryDelay)
+                retryDelay = (retryDelay * 2).coerceAtMost(30000L)
             }
         }
     }
@@ -479,6 +504,8 @@ class SyncService : Service() {
     // Her 3 sn: konum gonder, birlikte izleme suresini say, kaldigin yeri kaydet
     private val heartbeat = object : Runnable {
         override fun run() {
+            beatCount++
+            if (beatCount % 80 == 0) ws?.send("{\"type\":\"ping\"}")   // ~4 dk
             if (lastState == PlaybackState.STATE_PLAYING && !iAmBuffering) {
                 if (position() != null) send("heartbeat", false)
                 if (partnerOnline && connectedToRoom) {
